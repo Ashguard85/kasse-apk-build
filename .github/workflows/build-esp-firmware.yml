@@ -55,11 +55,10 @@ jobs:
           SOURCE: ${{ inputs.source }}
         run: |
           set -euo pipefail
-          case "$SOURCE" in
-            auto)
-              if test -f kasse-source.zip; then SOURCE=apk-zip; else SOURCE=repository; fi
-              ;;
-            apk-zip|repository) ;;
-            *) echo "Invalid source: $SOURCE" >&2; exit 1 ;;
-          esac
-          if test "$SOURCE" = apk-zip; then
+          archive="$GITHUB_WORKSPACE/kasse-source.zip"
+          dest="$RUNNER_TEMP/kinderkasse-source"
+          root="$GITHUB_WORKSPACE"
+
+          # Resolve auto mode and validate the selected source.
+          test "$SOURCE" != auto || SOURCE="$(test -f "$archive" && echo apk-zip || echo repository)"
+          test "$SOURCE" = apk-zip || test "$SOURCE" = repository || { echo "Invalid source: $SOURCE" >&2; exit 1; }
