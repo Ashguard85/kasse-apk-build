@@ -1,0 +1,65 @@
+name: Build ESP32 Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Welches Gerät?"
+        type: choice
+        required: true
+        default: display
+        options:
+          - display
+          - drawer
+          - nfc-pn532
+          - nfc-rc522
+          - all
+      source:
+        description: "Quellcode (auto bevorzugt kasse-source.zip)"
+        type: choice
+        required: true
+        default: auto
+        options:
+          - auto
+          - apk-zip
+          - repository
+
+permissions:
+  contents: read
+
+env:
+  ARDUINO_CLI_VERSION: '1.6.1'
+  ARDUINO_CLI_SHA256: 'dfc19ec8da960ac5ab8b527a8964ce1ba9252b29bf025971c496efc3294f24c4'
+  ESP32_CORE_VERSION: '3.3.5'
+  ESP32_INDEX_URL: 'https://espressif.github.io/arduino-esp32/package_esp32_index.json'
+  ARDUINO_UPDATER_ENABLE_NOTIFICATION: 'false'
+  ARDUINO_NETWORK_CONNECTION_TIMEOUT: '120s'
+
+jobs:
+  firmware:
+    name: Firmware ${{ matrix.device }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJSON(inputs.device == 'all' && '["display","drawer","nfc-pn532","nfc-rc522"]' || format('["{0}"]', inputs.device)) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Select KinderKasse source
+        env:
+          SOURCE: ${{ inputs.source }}
+        run: |
+          set -euo pipefail
+          case "$SOURCE" in
+            auto)
+              if test -f kasse-source.zip; then SOURCE=apk-zip; else SOURCE=repository; fi
+              ;;
+            apk-zip|repository) ;;
+            *) echo "Invalid source: $SOURCE" >&2; exit 1 ;;
+          esac
+          if test "$SOURCE" = apk-zip; then
