@@ -62,3 +62,169 @@ jobs:
           # Resolve auto mode and validate the selected source.
           test "$SOURCE" != auto || SOURCE="$(test -f "$archive" && echo apk-zip || echo repository)"
           test "$SOURCE" = apk-zip || test "$SOURCE" = repository || { echo "Invalid source: $SOURCE" >&2; exit 1; }
+
+          # Only extract when apk-zip mode is selected. No multiline if block.
+          test "$SOURCE" != apk-zip || test -f "$archive" || { echo "kasse-source.zip missing in repository root" >&2; exit 1; }
+          test "$SOURCE" != apk-zip || mkdir -p "$dest"
+          test "$SOURCE" != apk-zip || unzip -q "$archive" -d "$dest"
+          test "$SOURCE" != apk-zip || root="$dest/kasse"
+
+          test -d "$root/devices" || { echo "devices/ not found in selected source" >&2; exit 1; }
+          printf 'SOURCE_ROOT=%s\nSOURCE_KIND=%s\n' "$root" "$SOURCE" >> "$GITHUB_ENV"
+          echo "Selected source: $SOURCE ($root)"
+
+      - name: Install pinned Arduino CLI
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/kinderkasse-arduino-cli"
+          mkdir -p "$dest"
+          asset="$dest/arduino-cli.tar.gz"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/arduino/arduino-cli/releases/download/v${ARDUINO_CLI_VERSION}/arduino-cli_${ARDUINO_CLI_VERSION}_Linux_64bit.tar.gz" \
+            --output "$asset"
+          printf '%s  %s\n' "$ARDUINO_CLI_SHA256" "$asset" | sha256sum --check
+          tar -xzf "$asset" -C "$dest" arduino-cli
+          echo "$dest" >> "$GITHUB_PATH"
+          "$dest/arduino-cli" version
+
+      - name: Install pinned ESP32 platform
+        run: |
+          set -euo pipefail
+          arduino-cli core update-index --additional-urls "$ESP32_INDEX_URL"
+          arduino-cli core install "esp32:esp32@$ESP32_CORE_VERSION" --additional-urls "$ESP32_INDEX_URL"
+          arduino-cli lib update-index
+
+      - name: Build firmware and verify full flash image
+        env:
+          DEVICE: ${{ matrix.device }}
+        run: |
+          set -euo pipefail
+          case "$DEVICE" in
+            display)
+              rel="devices/display-box/KinderKasseDisplay"
+              fqbn="esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=default,PartitionScheme=huge_app,CPUFreq=240,FlashMode=qio"
+              chip="ESP32-S3"; chip_id=9; flash_mb=16; boot_offset=0
+              board="Waveshare ESP32-S3-Touch-LCD-4.3 (original, 16 MB Flash / 8 MB OPI PSRAM, not 4.3B/C)"
+              libs=("GFX Library for Arduino@1.6.4" "ArduinoJson@7.4.3")
+              ;;
+            drawer)
+              rel="devices/drawer-box/KinderKasseDrawer"
+              fqbn="esp32:esp32:esp32c3:FlashSize=4M,CDCOnBoot=cdc,PartitionScheme=huge_app"
+              chip="ESP32-C3"; chip_id=5; flash_mb=4; boot_offset=0
+              board="ESP32-C3 SuperMini (4 MB Flash)"
+              libs=("NimBLE-Arduino@2.3.7" "WiFiManager@2.0.17" "ESP32Servo@3.0.9")
+              ;;
+            nfc-pn532)
+              rel="devices/nfc-box/KinderKasseNFC_PN532"
+              fqbn="esp32:esp32:esp32:FlashSize=4M,PartitionScheme=huge_app"
+              chip="ESP32"; chip_id=0; flash_mb=4; boot_offset=4096
+              board="Classic ESP32 (4 MB Flash), PN532 on I2C GPIO 21/22"
+              libs=("Adafruit BusIO@1.17.0" "Adafruit PN532@1.3.4")
+              ;;
+            nfc-rc522)
+              rel="devices/nfc-box/KinderKasseNFC_RC522"
+              fqbn="esp32:esp32:esp32:FlashSize=4M,PartitionScheme=huge_app"
+              chip="ESP32"; chip_id=0; flash_mb=4; boot_offset=4096
+              board="Classic ESP32 (4 MB Flash), RC522 via SPI"
+              libs=("MFRC522@1.4.12")
+              ;;
+            *) echo "Unknown device: $DEVICE" >&2; exit 1 ;;
+          esac
+          sketch="$SOURCE_ROOT/$rel"
+          base="${rel##*/}"
+          test -f "$sketch/$base.ino"
+          for lib in "${libs[@]}"; do
+            arduino-cli lib install --no-deps "$lib"
+          done
+          arduino-cli lib list
+          arduino-cli board details --fqbn "$fqbn"
+          build_dir="$RUNNER_TEMP/kinderkasse-esp-build"
+          artifact="$RUNNER_TEMP/kinderkasse-esp-artifact"
+          mkdir -p "$build_dir" "$artifact"
+          arduino-cli compile --fqbn "$fqbn" --build-path "$build_dir" "$sketch"
+          merged="$build_dir/$base.ino.merged.bin"
+          app="$build_dir/$base.ino.bin"
+          partitions="$build_dir/$base.ino.partitions.bin"
+
+          # Never publish an app-only image as a flash-at-zero image.
+          # Verify the merged file produced by the ESP32 Arduino platform.
+          python3 - "$merged" "$app" "$partitions" "$chip_id" "$flash_mb" "$boot_offset" <<'PY'
+          import pathlib
+          import sys
+
+          merged, app, part = [pathlib.Path(p).read_bytes() for p in sys.argv[1:4]]
+          chip_id, flash_mb, boot_offset = map(int, sys.argv[4:7])
+
+          def check(ok, message):
+              if not ok:
+                  raise SystemExit("Invalid flash image: " + message)
+
+          check(0 < len(merged) <= flash_mb * 1024 * 1024, "flash size")
+          check(len(app) >= 24 and app[0] == 0xE9, "app header")
+          check(int.from_bytes(app[12:14], "little") == chip_id, "app chip ID")
+          boot = merged[boot_offset:boot_offset+24]
+          check(len(boot) == 24 and boot[0] == 0xE9, "bootloader header")
+          check(int.from_bytes(boot[12:14], "little") == chip_id, "bootloader chip ID")
+          check(len(part) >= 32 and part.startswith(b"\xaa\x50"), "partition table magic")
+          check(merged[0x8000:0x8000+len(part)] == part, "partition table at 0x8000")
+          check(merged[0x10000:0x10000+len(app)] == app, "app at 0x10000")
+          print("Full flash image verified:", len(merged), "bytes")
+          PY
+
+          cp "$merged" "$artifact/$base.bin"
+          project_version=$(cat "$SOURCE_ROOT/VERSION" 2>/dev/null || echo unknown)
+          fw_version=$(sed -nE 's/.*FW_VERSION[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$sketch/$base.ino" | head -n 1)
+          fw_version="${fw_version:-not separately versioned}"
+          cat > "$artifact/FLASHEN.txt" <<INFO
+          KinderKasse ESP32 Firmware
+
+          Projekt: $project_version
+          Firmware: $fw_version
+          Geraet: $DEVICE
+          Hardware: $board
+          Chip: $chip
+          Quellcode: $SOURCE_KIND
+          Git-Commit: $GITHUB_SHA
+          Board: $fqbn
+          Arduino CLI: $ARDUINO_CLI_VERSION
+          ESP32 Core: $ESP32_CORE_VERSION
+          Bibliotheken: ${libs[*]}
+
+          Datei: $base.bin
+          Flash-Adresse: 0x0
+
+          1. ZIP entpacken. Nur die passende BIN-Datei verwenden.
+          2. Geraet mit USB-Datenkabel anschliessen.
+          3. Chrome/Edge: https://espressif.github.io/esptool-js/
+          4. Program / Connect, richtigen COM-Port und Chip pruefen.
+          5. Flash Address 0x0, Datei $base.bin auswaehlen.
+             Erase all NICHT aktivieren; falls angeboten Flash-Einstellungen beibehalten.
+          6. Program starten, erfolgreiches Ende abwarten, Disconnect, Neustart.
+          7. In der KinderKasse die Funktion / BLE-Verbindung testen.
+
+          Achtung: Das vollstaendige Image kann lokale ESP-Einstellungen
+          auch ohne Erase all ueberschreiben. WLAN-/Serverdaten vorher notieren.
+          Bei Drawer vor dem Flashen eigene Servo-Winkel im Sketch kontrollieren
+          und Mechanik zur ersten Funktionspruefung loesen.
+          Nur fuer die oben genannte Hardware, keine anderen Board-Varianten.
+          INFO
+          (
+            cd "$artifact"
+            sha256sum "$base.bin" FLASHEN.txt > SHA256SUMS.txt
+          )
+          {
+            echo "### ESP32 firmware: $DEVICE"
+            echo "- KinderKasse: $project_version"
+            echo "- Firmware: $fw_version"
+            echo "- Hardware: $board"
+            echo "- Flash file: $base.bin"
+            echo "- Flash address: 0x0"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload flash image
+        uses: actions/upload-artifact@v6
+        with:
+          name: KinderKasse-ESP32-${{ matrix.device }}
+          path: ${{ runner.temp }}/kinderkasse-esp-artifact/
+          if-no-files-found: error
+          retention-days: 30
